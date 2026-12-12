@@ -3,6 +3,7 @@ package cipher
 import (
 	stdcipher "crypto/cipher"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -24,6 +25,18 @@ const (
 )
 
 func EncryptFile(srcPath, dstPath, algorithm string, key []byte) error {
+	return encryptFile(srcPath, dstPath, algorithm, key, nil)
+}
+
+func EncryptFileWithHash(srcPath, dstPath, algorithm string, key []byte) ([sha256.Size]byte, error) {
+	digest := sha256.New()
+	if err := encryptFile(srcPath, dstPath, algorithm, key, digest); err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	return [sha256.Size]byte(digest.Sum(nil)), nil
+}
+
+func encryptFile(srcPath, dstPath, algorithm string, key []byte, digest io.Writer) error {
 	var id byte
 	switch strings.ToLower(algorithm) {
 	case AlgorithmMacGuffin:
@@ -53,7 +66,7 @@ func EncryptFile(srcPath, dstPath, algorithm string, key []byte) error {
 		return fmt.Errorf("cipher: generate file IV: %w", err)
 	}
 	stream := stdcipher.NewCTR(block, iv)
-	return writeCTRFile(dstPath, src, stream, header)
+	return writeCTRFile(dstPath, src, stream, header, digest)
 }
 
 func DecryptFile(srcPath, dstPath string, key []byte) error {
@@ -82,7 +95,7 @@ func DecryptFile(srcPath, dstPath string, key []byte) error {
 		return fmt.Errorf("cipher: read file IV: %w", err)
 	}
 	stream := stdcipher.NewCTR(block, iv)
-	return writeCTRFile(dstPath, src, stream, nil)
+	return writeCTRFile(dstPath, src, stream, nil, nil)
 }
 
 func newFileBlock(id byte, key []byte) (stdcipher.Block, error) {
@@ -96,7 +109,7 @@ func newFileBlock(id byte, key []byte) (stdcipher.Block, error) {
 	}
 }
 
-func writeCTRFile(dstPath string, src io.Reader, stream stdcipher.Stream, header []byte) (err error) {
+func writeCTRFile(dstPath string, src io.Reader, stream stdcipher.Stream, header []byte, digest io.Writer) (err error) {
 	dst, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
@@ -112,13 +125,17 @@ func writeCTRFile(dstPath string, src io.Reader, stream stdcipher.Stream, header
 		}
 	}()
 
+	var out io.Writer = dst
+	if digest != nil {
+		out = io.MultiWriter(out, digest)
+	}
 	if len(header) > 0 {
-		if _, err := dst.Write(header); err != nil {
+		if _, err := out.Write(header); err != nil {
 			return fmt.Errorf("cipher: write file header: %w", err)
 		}
 	}
 	reader := &stdcipher.StreamReader{S: stream, R: src}
-	if _, err := io.Copy(dst, reader); err != nil {
+	if _, err := io.Copy(out, reader); err != nil {
 		return fmt.Errorf("cipher: process file data: %w", err)
 	}
 	return nil

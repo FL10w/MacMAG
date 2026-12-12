@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/FL10w/MacMAG/internal/storage"
 	"golang.org/x/crypto/bcrypt"
@@ -33,8 +34,8 @@ type credentials struct {
 
 func readCredentials(w http.ResponseWriter, r *http.Request) (credentials, bool) {
 	var input credentials
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxAuthBody))
-	if err := decoder.Decode(&input); err != nil || decoder.Decode(new(any)) != io.EOF {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxAuthBody))
+	if err != nil || !utf8.Valid(body) || json.Unmarshal(body, &input) != nil {
 		http.Error(w, "invalid JSON", http.StatusBadRequest)
 		return credentials{}, false
 	}

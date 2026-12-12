@@ -6,7 +6,9 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"os"
 	"strconv"
+	"time"
 
 	"github.com/FL10w/MacMAG/internal/storage"
 )
@@ -45,11 +47,29 @@ func (s *Server) uploadFile(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := s.files.Save(userID, r.PathValue("name"), r.Body); err != nil {
+	body := uploadReader{body: r.Body, response: http.NewResponseController(w)}
+	if err := s.files.Save(userID, r.PathValue("name"), body); err != nil {
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			http.Error(w, "upload timed out", http.StatusRequestTimeout)
+			return
+		}
 		writeFileError(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusCreated)
+}
+
+type uploadReader struct {
+	body     io.Reader
+	response *http.ResponseController
+}
+
+func (r uploadReader) Read(p []byte) (int, error) {
+	err := r.response.SetReadDeadline(time.Now().Add(15 * time.Second))
+	if err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return 0, err
+	}
+	return r.body.Read(p)
 }
 
 func (s *Server) downloadFile(w http.ResponseWriter, r *http.Request) {

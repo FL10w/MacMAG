@@ -3,16 +3,15 @@ package client
 import (
 	"bufio"
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/FL10w/MacMAG/internal/cipher"
 )
@@ -23,86 +22,164 @@ const (
 	listJob     = "Получение списка"
 	uploadJob   = "Отправка"
 	downloadJob = "Скачивание"
+	deleteJob   = "Удаление"
+)
+
+type fileAction uint8
+
+const (
+	listOnly fileAction = iota
+	downloadSelected
+	deleteSelected
 )
 
 type jobResult struct {
 	kind    string
 	token   string
+	login   string
 	message string
 	files   []FileInfo
+	action  fileAction
 	err     error
 }
 
 type menu struct {
-	ctx          context.Context
-	api          *API
-	out          io.Writer
-	results      chan jobResult
-	workers      sync.WaitGroup
-	token        string
-	loginPending bool
-	listPending  bool
-	queuedFiles  *jobResult
-	prompt       string
-	accept       func(string)
-	atMenu       bool
-	exiting      bool
+	ctx           context.Context
+	api           *API
+	keys          keyStore
+	out           io.Writer
+	results       chan jobResult
+	workers       sync.WaitGroup
+	token         string
+	login         string
+	sessionCtx    context.Context
+	cancelSession context.CancelFunc
+	loginPending  bool
+	listPending   bool
+	queuedFiles   *jobResult
+	prompt        string
+	accept        func(string)
+	atMenu        bool
+	exiting       bool
+	inputClosed   bool
 }
 
 func Run(ctx context.Context, api *API, input io.Reader, output io.Writer) error {
+	config, err := os.UserConfigDir()
+	if err != nil {
+		return fmt.Errorf("определить папку хранилища ключей: %w", err)
+	}
+	return RunWithKeyDir(ctx, api, filepath.Join(config, "MacMAG", "keys"), input, output)
+}
+
+func RunWithKeyDir(ctx context.Context, api *API, keyDir string, input io.Reader, output io.Writer) error {
 	ctx, cancel := context.WithCancel(ctx)
-	m := menu{ctx: ctx, api: api, out: output, results: make(chan jobResult)}
+	out := &menuOutput{writer: output}
+	m := menu{ctx: ctx, api: api, keys: keyStore{dir: keyDir}, out: out, results: make(chan jobResult)}
 	defer func() {
 		cancel()
 		m.workers.Wait()
 	}()
-	lines := readMenuInput(ctx, input)
 	m.showMenu()
-	for !m.exiting {
+	var lines <-chan menuInput
+	if out.err == nil {
+		lines = readMenuInput(ctx, input)
+	}
+	drained := make(chan struct{})
+	for out.err == nil && !m.exiting {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-drained:
+			return nil
 		case input, open := <-lines:
 			if !open {
-				return nil
+				lines = nil
+				m.inputClosed = true
+				go func() {
+					m.workers.Wait()
+					close(drained)
+				}()
+				continue
 			}
 			if input.err != nil {
 				return fmt.Errorf("чтение ввода: %w", input.err)
 			}
-			m.accept(input.text)
+			if input.message != "" {
+				m.reject(input.message)
+			} else {
+				m.accept(input.text)
+			}
 		case result := <-m.results:
 			m.complete(result)
 		}
 	}
+	if out.err != nil {
+		return fmt.Errorf("запись вывода: %w", out.err)
+	}
 	return nil
 }
 
+type menuOutput struct {
+	writer io.Writer
+	err    error
+}
+
+func (o *menuOutput) Write(p []byte) (int, error) {
+	if o.err != nil {
+		return 0, o.err
+	}
+	n, err := o.writer.Write(p)
+	if err == nil && n < len(p) {
+		err = io.ErrShortWrite
+	}
+	o.err = err
+	return n, err
+}
+
 type menuInput struct {
-	text string
-	err  error
+	text    string
+	message string
+	err     error
 }
 
 func readMenuInput(ctx context.Context, input io.Reader) <-chan menuInput {
 	lines := make(chan menuInput)
 	go func() {
 		defer close(lines)
-		reader := bufio.NewReader(input)
-		for {
-			line, err := reader.ReadString('\n')
-			if len(line) > 0 {
-				select {
-				case lines <- menuInput{text: strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")}:
-				case <-ctx.Done():
-					return
+		reader := bufio.NewReaderSize(input, 128*1024)
+		first := true
+		for ctx.Err() == nil {
+			line, err := reader.ReadSlice('\n')
+			tooLong := errors.Is(err, bufio.ErrBufferFull)
+			for errors.Is(err, bufio.ErrBufferFull) && ctx.Err() == nil {
+				line, err = reader.ReadSlice('\n')
+			}
+			var event menuInput
+			switch {
+			case ctx.Err() != nil:
+				return
+			case err != nil && !errors.Is(err, io.EOF):
+				event.err = err
+			case tooLong:
+				event.message = "Слишком длинная строка."
+			case len(line) == 0:
+				return
+			case !utf8.Valid(line):
+				event.message = "Некорректная кодировка ввода. Используйте UTF-8."
+			default:
+				event.text = strings.TrimSuffix(strings.TrimSuffix(string(line), "\n"), "\r")
+				if first {
+					event.text = strings.TrimPrefix(event.text, "\uFEFF")
 				}
 			}
+			first = false
+			select {
+			case lines <- event:
+			case <-ctx.Done():
+				return
+			}
 			if err != nil {
-				if !errors.Is(err, io.EOF) {
-					select {
-					case lines <- menuInput{err: err}:
-					case <-ctx.Done():
-					}
-				}
 				return
 			}
 		}
@@ -111,14 +188,21 @@ func readMenuInput(ctx context.Context, input io.Reader) <-chan menuInput {
 }
 
 func (m *menu) showMenu() {
+	if m.inputClosed {
+		return
+	}
 	if result := m.queuedFiles; result != nil {
 		m.queuedFiles = nil
 		if result.token == m.token {
-			m.chooseDownload(result.token, result.files)
+			m.chooseFile(result.token, result.files, result.action)
 			return
 		}
 	}
-	fmt.Fprintln(m.out, "\n1. Регистрация\n2. Вход\n3. Отправка файла\n4. Получение файла\n0. Выход")
+	if m.token == "" {
+		fmt.Fprintln(m.out, "\n1. Регистрация\n2. Вход\n0. Закрыть программу")
+	} else {
+		fmt.Fprintf(m.out, "\nВы вошли как: %s\n1. Отправка файла\n2. Получение файла\n3. Список файлов\n4. Удаление файла\n0. Выйти из аккаунта\n", m.login)
+	}
 	m.ask("Выбор: ", m.chooseAction)
 	m.atMenu = true
 }
@@ -137,46 +221,82 @@ func (m *menu) reject(message string) {
 
 func (m *menu) chooseAction(input string) {
 	choice := strings.TrimSpace(input)
+	if choice == "0" {
+		if m.token == "" {
+			m.exiting = true
+			return
+		}
+		m.clearSession()
+		fmt.Fprintln(m.out, "Вы вышли из аккаунта.")
+		m.showMenu()
+		return
+	}
+	if m.loginPending {
+		fmt.Fprintln(m.out, "Вход уже выполняется.")
+		return
+	}
+	if m.token == "" {
+		switch choice {
+		case "1":
+			m.askCredentials(registerJob)
+		case "2":
+			m.askCredentials(loginJob)
+		case "3", "4":
+			m.reject("Сначала войдите в учётную запись.")
+		default:
+			m.reject("Неизвестный пункт меню.")
+		}
+		return
+	}
 	switch choice {
 	case "1":
-		m.askCredentials(registerJob)
+		m.askUpload(m.token)
 	case "2":
-		if m.loginPending {
-			m.reject("Вход уже выполняется.")
-			return
-		}
-		m.askCredentials(loginJob)
-	case "3", "4":
-		if m.token == "" {
-			m.reject("Сначала войдите в учётную запись.")
-			return
-		}
-		if choice == "3" {
-			m.askUpload(m.token)
-		} else {
-			m.requestList(m.token)
-		}
-	case "0":
-		m.exiting = true
+		m.requestList(m.token, downloadSelected)
+	case "3":
+		m.requestList(m.token, listOnly)
+	case "4":
+		m.requestList(m.token, deleteSelected)
 	default:
 		m.reject("Неизвестный пункт меню.")
 	}
 }
 
+func (m *menu) clearSession() {
+	m.cancelSession()
+	m.sessionCtx, m.cancelSession = nil, nil
+	m.login, m.token = "", ""
+	m.listPending, m.queuedFiles = false, nil
+}
+
 func (m *menu) start(work func(context.Context) jobResult) {
+	ctx := m.ctx
+	if m.sessionCtx != nil {
+		ctx = m.sessionCtx
+	}
 	m.workers.Add(1)
 	go func() {
 		defer m.workers.Done()
-		result := work(m.ctx)
+		result := work(ctx)
 		select {
 		case m.results <- result:
-		case <-m.ctx.Done():
+		case <-ctx.Done():
 		}
 	}()
-	m.showMenu()
+	if m.loginPending {
+		return
+	}
+	if m.queuedFiles != nil {
+		m.showMenu()
+		return
+	}
+	m.prompt, m.accept, m.atMenu = "Выбор: ", m.chooseAction, true
 }
 
 func (m *menu) complete(result jobResult) {
+	if result.kind != loginJob && result.token != "" && result.token != m.token {
+		return
+	}
 	if result.kind == loginJob {
 		m.loginPending = false
 	}
@@ -186,20 +306,26 @@ func (m *menu) complete(result jobResult) {
 	fmt.Fprintln(m.out)
 	switch {
 	case result.err != nil:
-		if errors.Is(result.err, ErrUnauthorized) && result.token == m.token {
-			m.token = ""
-			m.queuedFiles = nil
-		}
 		fmt.Fprintf(m.out, "%s — %v\n", result.kind, result.err)
+		sessionExpired := result.token != "" && errors.Is(result.err, ErrUnauthorized)
+		if sessionExpired {
+			m.clearSession()
+		}
+		if result.kind == loginJob || sessionExpired {
+			m.showMenu()
+			return
+		}
 	case result.kind == loginJob:
-		m.token = result.token
-		m.queuedFiles = nil
+		m.token, m.login = result.token, result.login
+		m.sessionCtx, m.cancelSession = context.WithCancel(m.ctx)
 		fmt.Fprintln(m.out, "Вход выполнен.")
+		m.showMenu()
+		return
 	case result.kind == listJob:
-		if result.token != m.token {
-			fmt.Fprintln(m.out, "Учётная запись изменилась. Запросите список снова.")
-		} else if len(result.files) == 0 {
+		if len(result.files) == 0 {
 			fmt.Fprintln(m.out, "На сервере пока нет файлов.")
+		} else if result.action == listOnly {
+			m.printFiles(result.files)
 		} else {
 			m.queuedFiles = &result
 			if m.atMenu {
@@ -211,7 +337,13 @@ func (m *menu) complete(result jobResult) {
 	default:
 		fmt.Fprintln(m.out, result.message)
 	}
-	fmt.Fprint(m.out, m.prompt)
+	if m.atMenu {
+		m.showMenu()
+		return
+	}
+	if !m.inputClosed {
+		fmt.Fprint(m.out, m.prompt)
+	}
 }
 
 func (m *menu) askCredentials(kind string) {
@@ -232,9 +364,10 @@ func (m *menu) askCredentials(kind string) {
 			}
 			if kind == loginJob {
 				m.loginPending = true
+				m.ask("", m.chooseAction)
 				m.start(func(ctx context.Context) jobResult {
 					token, err := m.api.Login(ctx, login, password)
-					return jobResult{kind: loginJob, token: token, err: err}
+					return jobResult{kind: loginJob, token: token, login: login, err: err}
 				})
 				return
 			}
@@ -263,28 +396,21 @@ func (m *menu) askUpload(token string) {
 				m.reject("Выберите алгоритм под номером 1 или 2.")
 				return
 			}
-			m.ask(keyPrompt(algorithm), func(input string) {
-				key, err := parseKey(input, algorithm)
-				if err != nil {
-					m.reject(err.Error())
-					return
-				}
-				if token != m.token {
-					m.reject("Вход изменился. Начните отправку снова.")
-					return
-				}
-				name := filepath.Base(path) + ".enc"
-				fmt.Fprintf(m.out, "Отправка файла /%s началась.\n", name)
-				m.start(func(ctx context.Context) jobResult {
-					err := uploadEncrypted(ctx, m.api, token, path, name, algorithm, key)
-					return jobResult{kind: uploadJob, token: token, message: "Файл отправлен — /" + name, err: err}
-				})
+			if token != m.token {
+				m.reject("Вход изменился. Начните отправку снова.")
+				return
+			}
+			name := filepath.Base(path) + ".enc"
+			fmt.Fprintf(m.out, "Отправка файла /%s началась.\n", name)
+			m.start(func(ctx context.Context) jobResult {
+				err := uploadEncrypted(ctx, m.api, m.keys, token, path, name, algorithm)
+				return jobResult{kind: uploadJob, token: token, message: "Файл отправлен — /" + name, err: err}
 			})
 		})
 	})
 }
 
-func (m *menu) requestList(token string) {
+func (m *menu) requestList(token string, action fileAction) {
 	if m.listPending {
 		m.reject("Список файлов уже запрашивается.")
 		return
@@ -293,15 +419,23 @@ func (m *menu) requestList(token string) {
 	fmt.Fprintln(m.out, "Запрашиваю список файлов.")
 	m.start(func(ctx context.Context) jobResult {
 		files, err := m.api.ListFiles(ctx, token)
-		return jobResult{kind: listJob, token: token, files: files, err: err}
+		return jobResult{kind: listJob, token: token, files: files, action: action, err: err}
 	})
 }
 
-func (m *menu) chooseDownload(token string, files []FileInfo) {
+func (m *menu) printFiles(files []FileInfo) {
 	for i, file := range files {
 		fmt.Fprintf(m.out, "%d. %s — %d байт\n", i+1, file.Path, file.Size)
 	}
-	m.ask("Номер файла (0 — назад): ", func(input string) {
+}
+
+func (m *menu) chooseFile(token string, files []FileInfo, action fileAction) {
+	m.printFiles(files)
+	prompt, selected := "Номер файла (0 — назад): ", m.askDownload
+	if action == deleteSelected {
+		prompt, selected = "Номер файла для удаления (0 — назад): ", m.deleteFile
+	}
+	m.ask(prompt, func(input string) {
 		number, err := strconv.Atoi(strings.TrimSpace(input))
 		if err != nil || number < 0 || number > len(files) {
 			m.reject("Выберите номер файла из списка.")
@@ -312,32 +446,36 @@ func (m *menu) chooseDownload(token string, files []FileInfo) {
 			return
 		}
 		name := strings.TrimPrefix(files[number-1].Path, "/")
-		m.askDownload(token, name)
+		selected(token, name)
+	})
+}
+
+func (m *menu) deleteFile(token, name string) {
+	if token != m.token {
+		m.reject("Вход изменился. Откройте список снова.")
+		return
+	}
+	m.start(func(ctx context.Context) jobResult {
+		err := m.api.DeleteFile(ctx, token, name)
+		return jobResult{kind: deleteJob, token: token, message: "Файл удалён — /" + name, err: err}
 	})
 }
 
 func (m *menu) askDownload(token, name string) {
-	m.ask(keyPrompt(""), func(input string) {
-		key, err := parseKey(input, "")
-		if err != nil {
-			m.reject(err.Error())
+	m.ask("Путь к новому файлу с исходным расширением: ", func(input string) {
+		path := inputPath(input)
+		if path == "" {
+			m.reject("Укажите путь для сохранения файла.")
 			return
 		}
-		m.ask("Путь к новому файлу с исходным расширением: ", func(input string) {
-			path := inputPath(input)
-			if path == "" {
-				m.reject("Укажите путь для сохранения файла.")
-				return
-			}
-			if token != m.token {
-				m.reject("Вход изменился. Откройте список снова.")
-				return
-			}
-			fmt.Fprintf(m.out, "Скачивание файла /%s началось.\n", name)
-			m.start(func(ctx context.Context) jobResult {
-				err := downloadEncrypted(ctx, m.api, token, name, path, key)
-				return jobResult{kind: downloadJob, token: token, message: "Файл сохранён — " + path, err: err}
-			})
+		if token != m.token {
+			m.reject("Вход изменился. Откройте список снова.")
+			return
+		}
+		fmt.Fprintf(m.out, "Скачивание файла /%s началось.\n", name)
+		m.start(func(ctx context.Context) jobResult {
+			err := downloadEncrypted(ctx, m.api, m.keys, token, name, path)
+			return jobResult{kind: downloadJob, token: token, message: "Файл сохранён — " + path, err: err}
 		})
 	})
 }
@@ -348,102 +486,4 @@ func inputPath(input string) string {
 		return path[1 : len(path)-1]
 	}
 	return path
-}
-
-func keyPrompt(algorithm string) string {
-	if algorithm == cipher.AlgorithmMacGuffin {
-		return "Ключ MacGuffin в hex, 32 символа (16 байт): "
-	}
-	if algorithm == cipher.AlgorithmMagenta {
-		return "Ключ MAGENTA в hex, 32, 48 или 64 символа (16, 24 или 32 байта): "
-	}
-	return "Ключ в hex. MacGuffin — 32 символа, MAGENTA — 32, 48 или 64: "
-}
-
-func parseKey(input, algorithm string) ([]byte, error) {
-	text := strings.TrimSpace(input)
-	switch {
-	case algorithm == cipher.AlgorithmMacGuffin && len(text) != 32:
-		return nil, errors.New("Для MacGuffin нужен ключ из 32 hex-символов.")
-	case len(text) != 32 && len(text) != 48 && len(text) != 64:
-		return nil, errors.New("Ключ должен состоять из 32, 48 или 64 hex-символов.")
-	}
-	key, err := hex.DecodeString(text)
-	if err != nil {
-		return nil, errors.New("Ключ должен содержать только цифры 0–9 и буквы A–F.")
-	}
-	return key, nil
-}
-
-func uploadEncrypted(ctx context.Context, api *API, token, source, name, algorithm string, key []byte) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	info, err := os.Stat(source)
-	if err != nil {
-		return fmt.Errorf("открыть исходный файл: %w", err)
-	}
-	if !info.Mode().IsRegular() {
-		return errors.New("укажите путь к обычному файлу")
-	}
-	return withTemporaryFile(func(path string) error {
-		if err := cipher.EncryptFile(source, path, algorithm, key); err != nil {
-			return fmt.Errorf("зашифровать файл: %w", err)
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		file, err := os.Open(path)
-		if err != nil {
-			return fmt.Errorf("открыть зашифрованный файл: %w", err)
-		}
-		defer file.Close()
-		info, err := file.Stat()
-		if err != nil {
-			return fmt.Errorf("определить размер файла: %w", err)
-		}
-		return api.UploadFile(ctx, token, name, file, info.Size())
-	})
-}
-
-func downloadEncrypted(ctx context.Context, api *API, token, name, destination string, key []byte) error {
-	if _, err := os.Lstat(destination); err == nil {
-		return errors.New("выходной файл уже существует, укажите новый путь")
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("проверить выходной путь: %w", err)
-	}
-	return withTemporaryFile(func(path string) error {
-		file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-		if err != nil {
-			return fmt.Errorf("создать временный файл: %w", err)
-		}
-		downloadErr := api.DownloadFile(ctx, token, name, file)
-		closeErr := file.Close()
-		if downloadErr != nil {
-			return downloadErr
-		}
-		if closeErr != nil {
-			return fmt.Errorf("закрыть временный файл: %w", closeErr)
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := cipher.DecryptFile(path, destination, key); err != nil {
-			return fmt.Errorf("расшифровать файл: %w", err)
-		}
-		return nil
-	})
-}
-
-func withTemporaryFile(work func(path string) error) (err error) {
-	dir, err := os.MkdirTemp("", "macmag-client-")
-	if err != nil {
-		return fmt.Errorf("создать временный каталог: %w", err)
-	}
-	defer func() {
-		if cleanupErr := os.RemoveAll(dir); cleanupErr != nil {
-			err = errors.Join(err, fmt.Errorf("удалить временный каталог: %w", cleanupErr))
-		}
-	}()
-	return work(filepath.Join(dir, "payload.enc"))
 }

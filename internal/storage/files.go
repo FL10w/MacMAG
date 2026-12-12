@@ -6,8 +6,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"unicode"
 	"unicode/utf8"
 )
@@ -80,7 +82,7 @@ func (s *FileStore) Save(userID int64, name string, src io.Reader) error {
 	if _, err := os.Lstat(dest); err == nil {
 		return ErrFileExists
 	} else if !errors.Is(err, fs.ErrNotExist) {
-		return err
+		return fileNameError(err)
 	}
 
 	staging := filepath.Join(s.root, ".uploads")
@@ -104,7 +106,7 @@ func (s *FileStore) Save(userID int64, name string, src io.Reader) error {
 	if errors.Is(err, fs.ErrExist) {
 		return ErrFileExists
 	}
-	return err
+	return fileNameError(err)
 }
 
 func (s *FileStore) Open(userID int64, name string) (*os.File, error) {
@@ -134,12 +136,24 @@ func (s *FileStore) regularFilePath(userID int64, name string) (string, error) {
 	path := filepath.Join(dir, name)
 	info, err := os.Lstat(path)
 	if err != nil {
-		return "", err
+		return "", fileNameError(err)
 	}
 	if !info.Mode().IsRegular() {
 		return "", fs.ErrNotExist
 	}
 	return path, nil
+}
+
+func fileNameError(err error) error {
+	const (
+		windowsInvalidName          = syscall.Errno(123)
+		windowsFilenameExceedsRange = syscall.Errno(206)
+	)
+	if errors.Is(err, syscall.ENAMETOOLONG) ||
+		(runtime.GOOS == "windows" && (errors.Is(err, windowsInvalidName) || errors.Is(err, windowsFilenameExceedsRange))) {
+		return ErrInvalidFileName
+	}
+	return err
 }
 
 func makeFileDirectory(path string) error {

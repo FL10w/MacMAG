@@ -130,6 +130,7 @@ func TestAuthRejectsInvalidRequests(t *testing.T) {
 			for _, tc := range []struct{ name, body string }{
 				{"EmptyBody", ""},
 				{"Malformed", `{"login":`},
+				{"InvalidUTF8", "{\"login\":\"\xff\",\"password\":\"test-password\"}"},
 				{"MissingField", `{"login":"alice"}`},
 				{"EmptyLogin", `{"login":"","password":"test-password"}`},
 				{"EmptyPassword", `{"login":"alice","password":""}`},

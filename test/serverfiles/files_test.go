@@ -157,7 +157,7 @@ func TestFilesRequireAuthorization(t *testing.T) {
 func TestFileNameCannotContainPath(t *testing.T) {
 	handler := newFileServer(t)
 	token := userToken(t, handler, "alice")
-	for _, path := range []string{"/files/child%2Freport.enc", "/files/child%5Creport.enc", "/files/%2E%2E"} {
+	for _, path := range []string{"/files/child%2Freport.enc", "/files/child%5Creport.enc", "/files/%2E%2E", "/files/" + strings.Repeat("x", 256)} {
 		t.Run(path, func(t *testing.T) {
 			requireStatus(t, request(handler, http.MethodPost, path, token, strings.NewReader("data")), http.StatusBadRequest)
 		})
@@ -223,4 +223,36 @@ func TestFailedUploadDoesNotPublishFile(t *testing.T) {
 	requireFiles(t, handler, token, []fileInfo{})
 	requireStatus(t, request(handler, http.MethodPost, fileURL, token, strings.NewReader("retry")), http.StatusCreated)
 	requireDownload(t, handler, token, []byte("retry"))
+}
+
+func TestUploadCanOutlastInitialReadDeadline(t *testing.T) {
+	handler := newFileServer(t)
+	token := userToken(t, handler, "alice")
+	server := httptest.NewUnstartedServer(handler)
+	server.Config.ReadTimeout = 100 * time.Millisecond
+	server.Start()
+	defer server.Close()
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	go func() {
+		defer writer.Close()
+		if _, err := io.WriteString(writer, "first "); err == nil {
+			time.Sleep(250 * time.Millisecond)
+			io.WriteString(writer, "last")
+		}
+	}()
+	req, err := http.NewRequest(http.MethodPost, server.URL+fileURL, reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("slow upload returned HTTP %d", resp.StatusCode)
+	}
+	requireDownload(t, handler, token, []byte("first last"))
 }

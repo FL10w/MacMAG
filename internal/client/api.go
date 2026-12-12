@@ -13,6 +13,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 var ErrUnauthorized = errors.New("сессия недействительна. Войдите снова")
@@ -59,11 +61,11 @@ func (a *API) Login(ctx context.Context, login, password string) (string, error)
 	var result struct {
 		Token string `json:"token"`
 	}
-	if err := json.NewDecoder(response.Body).Decode(&result); err != nil {
+	if !decodeResponse(response.Body, &result) ||
+		len(result.Token) != base64.RawURLEncoding.EncodedLen(32) {
 		return "", errors.New("сервер вернул некорректный токен")
 	}
-	decoded, err := base64.RawURLEncoding.Strict().DecodeString(result.Token)
-	if err != nil || len(decoded) != 32 {
+	if _, err := base64.RawURLEncoding.Strict().DecodeString(result.Token); err != nil {
 		return "", errors.New("сервер вернул некорректный токен")
 	}
 	return result.Token, nil
@@ -82,11 +84,28 @@ func (a *API) ListFiles(ctx context.Context, token string) ([]FileInfo, error) {
 		return nil, err
 	}
 	defer response.Body.Close()
-	var files []FileInfo
-	if err := json.NewDecoder(response.Body).Decode(&files); err != nil || files == nil {
-		return nil, errors.New("сервер вернул некорректный список файлов")
+	var entries []struct {
+		Path string `json:"path"`
+		Size *int64 `json:"size"`
+	}
+	invalidList := errors.New("сервер вернул некорректный список файлов")
+	if !decodeResponse(response.Body, &entries) || entries == nil {
+		return nil, invalidList
+	}
+	files := make([]FileInfo, 0, len(entries))
+	for _, entry := range entries {
+		name, ok := strings.CutPrefix(entry.Path, "/")
+		if !ok || !validFileName(name) || entry.Size == nil || *entry.Size < 0 {
+			return nil, invalidList
+		}
+		files = append(files, FileInfo{Path: entry.Path, Size: *entry.Size})
 	}
 	return files, nil
+}
+
+func decodeResponse(body io.Reader, value any) bool {
+	decoder := json.NewDecoder(body)
+	return decoder.Decode(value) == nil && decoder.Decode(new(any)) == io.EOF
 }
 
 func (a *API) UploadFile(ctx context.Context, token, name string, src io.Reader, size int64) error {
@@ -141,11 +160,36 @@ func (a *API) DownloadFile(ctx context.Context, token, name string, dst io.Write
 	return nil
 }
 
+func (a *API) DeleteFile(ctx context.Context, token, name string) error {
+	if token == "" {
+		return ErrUnauthorized
+	}
+	path, err := fileRoute(name)
+	if err != nil {
+		return err
+	}
+	req, err := a.newRequest(ctx, http.MethodDelete, path, token, nil)
+	if err != nil {
+		return err
+	}
+	response, err := a.send(req, http.StatusNoContent)
+	if err != nil {
+		return err
+	}
+	response.Body.Close()
+	return nil
+}
+
 func fileRoute(name string) (string, error) {
-	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
+	if !validFileName(name) {
 		return "", errors.New("укажите одно имя файла без пути")
 	}
 	return "/files/" + url.PathEscape(name), nil
+}
+
+func validFileName(name string) bool {
+	return name != "" && name != "." && name != ".." && utf8.ValidString(name) &&
+		!strings.ContainsAny(name, "/\\") && strings.IndexFunc(name, unicode.IsControl) < 0
 }
 
 func (a *API) sendCredentials(ctx context.Context, path, login, password string, status int) (*http.Response, error) {
@@ -212,6 +256,8 @@ func responseError(status int, authorizedRequest bool) error {
 			return errors.New("файл не найден")
 		}
 		return errors.New("маршрут не найден. Проверьте адрес сервера")
+	case http.StatusRequestTimeout:
+		return errors.New("сервер прервал запрос из-за слишком долгого ожидания данных")
 	case http.StatusConflict:
 		if authorizedRequest {
 			return errors.New("на сервере уже есть файл с таким именем")
