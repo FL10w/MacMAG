@@ -386,27 +386,43 @@ func (m *menu) askUpload(token string) {
 			return
 		}
 		m.ask("Алгоритм (1 — MacGuffin, 2 — MAGENTA): ", func(input string) {
-			var algorithm string
 			switch strings.TrimSpace(input) {
 			case "1":
-				algorithm = cipher.AlgorithmMacGuffin
+				m.startUpload(token, path, cipher.AlgorithmMacGuffin, 16)
 			case "2":
-				algorithm = cipher.AlgorithmMagenta
+				m.askMagentaKeySize(token, path)
 			default:
 				m.reject("Выберите алгоритм под номером 1 или 2.")
-				return
 			}
-			if token != m.token {
-				m.reject("Вход изменился. Начните отправку снова.")
-				return
-			}
-			name := filepath.Base(path) + ".enc"
-			fmt.Fprintf(m.out, "Отправка файла /%s началась.\n", name)
-			m.start(func(ctx context.Context) jobResult {
-				err := uploadEncrypted(ctx, m.api, m.keys, token, path, name, algorithm)
-				return jobResult{kind: uploadJob, token: token, message: "Файл отправлен — /" + name, err: err}
-			})
 		})
+	})
+}
+
+func (m *menu) askMagentaKeySize(token, path string) {
+	m.ask("Размер ключа MAGENTA (128, 192 или 256 бит, 0 — назад): ", func(input string) {
+		bits, err := strconv.Atoi(strings.TrimSpace(input))
+		switch {
+		case err == nil && bits == 0:
+			m.showMenu()
+		case err == nil && (bits == 128 || bits == 192 || bits == 256):
+			m.startUpload(token, path, cipher.AlgorithmMagenta, bits/8)
+		default:
+			fmt.Fprintln(m.out, "Введите 128, 192 или 256.")
+			m.askMagentaKeySize(token, path)
+		}
+	})
+}
+
+func (m *menu) startUpload(token, path, algorithm string, keyBytes int) {
+	if token != m.token {
+		m.reject("Вход изменился. Начните отправку снова.")
+		return
+	}
+	name := filepath.Base(path) + ".enc"
+	fmt.Fprintf(m.out, "Отправка файла /%s началась.\n", name)
+	m.start(func(ctx context.Context) jobResult {
+		err := uploadEncrypted(ctx, m.api, m.keys, token, path, name, algorithm, keyBytes)
+		return jobResult{kind: uploadJob, token: token, message: "Файл отправлен — /" + name, err: err}
 	})
 }
 

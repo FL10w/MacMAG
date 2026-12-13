@@ -69,11 +69,15 @@ func TestConsoleFileRoundTrip(t *testing.T) {
 	cases := []struct {
 		name        string
 		choice      string
+		keyBits     string
+		keyBytes    int
 		headerSize  int
 		algorithmID byte
 	}{
-		{"MacGuffin", "1", 14, 1},
-		{"MAGENTA", "2", 22, 2},
+		{"MacGuffin", "1", "", 16, 14, 1},
+		{"MAGENTA128", "2", "128", 16, 22, 2},
+		{"MAGENTA192", "2", "192", 24, 22, 2},
+		{"MAGENTA256", "2", "256", 32, 22, 2},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -120,6 +124,16 @@ func TestConsoleFileRoundTrip(t *testing.T) {
 			console.login(t)
 
 			console.send(t, "1\n"+source+"\n"+tc.choice+"\n")
+			if tc.keyBits != "" {
+				console.waitFor(t, "Размер ключа MAGENTA")
+				if tc.keyBits == "128" {
+					console.output.reset()
+					console.send(t, "64\n")
+					console.waitFor(t, "Введите 128, 192 или 256.")
+					console.waitFor(t, "Размер ключа MAGENTA")
+				}
+				console.send(t, tc.keyBits+"\n")
+			}
 			select {
 			case <-uploadStarted:
 			case <-console.ctx.Done():
@@ -131,6 +145,13 @@ func TestConsoleFileRoundTrip(t *testing.T) {
 			}
 			if len(entries) != 1 || !entries[0].Type().IsRegular() {
 				t.Fatal("client did not save exactly one key before upload")
+			}
+			keyInfo, err := entries[0].Info()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if keyInfo.Size() != int64(tc.keyBytes) {
+				t.Fatalf("stored key has %d bytes, want %d", keyInfo.Size(), tc.keyBytes)
 			}
 			if runtime.GOOS == "linux" {
 				for _, path := range []string{keyDir, filepath.Join(keyDir, entries[0].Name())} {

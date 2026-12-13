@@ -14,7 +14,7 @@ import (
 	"github.com/FL10w/MacMAG/internal/cipher"
 )
 
-func uploadEncrypted(ctx context.Context, api *API, keys keyStore, token, source, name, algorithm string) error {
+func uploadEncrypted(ctx context.Context, api *API, keys keyStore, token, source, name, algorithm string, keyBytes int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -26,11 +26,7 @@ func uploadEncrypted(ctx context.Context, api *API, keys keyStore, token, source
 		return errors.New("укажите путь к обычному файлу")
 	}
 
-	size := 32
-	if algorithm == cipher.AlgorithmMacGuffin {
-		size = 16
-	}
-	key := make([]byte, size)
+	key := make([]byte, keyBytes)
 	defer clear(key)
 	if _, err := rand.Read(key); err != nil {
 		return fmt.Errorf("сгенерировать ключ: %w", err)
