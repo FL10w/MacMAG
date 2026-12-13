@@ -16,8 +16,6 @@ type macGuffin struct {
 	roundKeys [macGuffinRounds][3]uint16
 }
 
-var _ stdcipher.Block = (*macGuffin)(nil)
-
 func NewMacGuffin(key []byte) (stdcipher.Block, error) {
 	if len(key) != macGuffinKeySize {
 		return nil, fmt.Errorf("cipher: invalid MacGuffin key size %d (want %d bytes)", len(key), macGuffinKeySize)

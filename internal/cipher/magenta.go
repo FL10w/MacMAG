@@ -12,8 +12,6 @@ type magenta struct {
 	rounds    int
 }
 
-var _ stdcipher.Block = (*magenta)(nil)
-
 func NewMagenta(key []byte) (stdcipher.Block, error) {
 	if len(key) != 16 && len(key) != 24 && len(key) != 32 {
 		return nil, fmt.Errorf("cipher: invalid MAGENTA key size %d (want 16, 24 or 32 bytes)", len(key))

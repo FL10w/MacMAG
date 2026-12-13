@@ -14,7 +14,7 @@ import (
 	"github.com/FL10w/MacMAG/internal/cipher"
 )
 
-func uploadEncrypted(ctx context.Context, api *API, keys keyStore, token, source, name, algorithm string, keyBytes int) error {
+func uploadEncrypted(ctx context.Context, api *API, keys keyStore, token, source, name string, algorithm cipher.Algorithm, keyBytes int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

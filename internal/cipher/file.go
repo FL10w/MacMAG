@@ -1,6 +1,7 @@
 package cipher
 
 import (
+	"bytes"
 	stdcipher "crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
@@ -8,65 +9,45 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strings"
 )
+
+type Algorithm byte
 
 const (
-	AlgorithmMacGuffin = "macguffin"
-	AlgorithmMagenta   = "magenta"
+	AlgorithmMacGuffin Algorithm = 1
+	AlgorithmMagenta   Algorithm = 2
 
-	fileMagic        = "MMAG"
-	fileVersion      = 1
-	fileMacGuffinID  = 1
-	fileMagentaID    = 2
-	fileVersionIndex = len(fileMagic)
-	fileIDIndex      = fileVersionIndex + 1
-	filePrefixSize   = fileIDIndex + 1
+	fileMagic      = "MMAG\x01"
+	filePrefixSize = len(fileMagic) + 1
 )
 
-func EncryptFile(srcPath, dstPath, algorithm string, key []byte) error {
-	return encryptFile(srcPath, dstPath, algorithm, key, nil)
-}
-
-func EncryptFileWithHash(srcPath, dstPath, algorithm string, key []byte) ([sha256.Size]byte, error) {
-	digest := sha256.New()
-	if err := encryptFile(srcPath, dstPath, algorithm, key, digest); err != nil {
-		return [sha256.Size]byte{}, err
-	}
-	return [sha256.Size]byte(digest.Sum(nil)), nil
-}
-
-func encryptFile(srcPath, dstPath, algorithm string, key []byte, digest io.Writer) error {
-	var id byte
-	switch strings.ToLower(algorithm) {
-	case AlgorithmMacGuffin:
-		id = fileMacGuffinID
-	case AlgorithmMagenta:
-		id = fileMagentaID
-	default:
-		return fmt.Errorf("cipher: unknown file algorithm %q", algorithm)
-	}
-	block, err := newFileBlock(id, key)
+func EncryptFileWithHash(srcPath, dstPath string, algorithm Algorithm, key []byte) ([sha256.Size]byte, error) {
+	block, err := newFileBlock(algorithm, key)
 	if err != nil {
-		return err
+		return [sha256.Size]byte{}, err
 	}
 
 	src, err := os.Open(srcPath)
 	if err != nil {
-		return err
+		return [sha256.Size]byte{}, err
 	}
 	defer src.Close()
 
 	header := make([]byte, filePrefixSize+block.BlockSize())
 	copy(header, fileMagic)
-	header[fileVersionIndex] = fileVersion
-	header[fileIDIndex] = id
+	header[len(fileMagic)] = byte(algorithm)
 	iv := header[filePrefixSize:]
 	if _, err := rand.Read(iv); err != nil {
-		return fmt.Errorf("cipher: generate file IV: %w", err)
+		return [sha256.Size]byte{}, fmt.Errorf("cipher: generate file IV: %w", err)
 	}
 	stream := stdcipher.NewCTR(block, iv)
-	return writeCTRFile(dstPath, src, stream, header, digest)
+	ciphertext := &stdcipher.StreamReader{S: stream, R: src}
+	contents := io.MultiReader(bytes.NewReader(header), ciphertext)
+	digest := sha256.New()
+	if err := writeFile(dstPath, io.TeeReader(contents, digest)); err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	return [sha256.Size]byte(digest.Sum(nil)), nil
 }
 
 func DecryptFile(srcPath, dstPath string, key []byte) error {
@@ -83,10 +64,7 @@ func DecryptFile(srcPath, dstPath string, key []byte) error {
 	if string(prefix[:len(fileMagic)]) != fileMagic {
 		return errors.New("cipher: invalid file signature")
 	}
-	if version := prefix[fileVersionIndex]; version != fileVersion {
-		return fmt.Errorf("cipher: unsupported file version %d", version)
-	}
-	block, err := newFileBlock(prefix[fileIDIndex], key)
+	block, err := newFileBlock(Algorithm(prefix[len(fileMagic)]), key)
 	if err != nil {
 		return err
 	}
@@ -95,21 +73,21 @@ func DecryptFile(srcPath, dstPath string, key []byte) error {
 		return fmt.Errorf("cipher: read file IV: %w", err)
 	}
 	stream := stdcipher.NewCTR(block, iv)
-	return writeCTRFile(dstPath, src, stream, nil, nil)
+	return writeFile(dstPath, &stdcipher.StreamReader{S: stream, R: src})
 }
 
-func newFileBlock(id byte, key []byte) (stdcipher.Block, error) {
-	switch id {
-	case fileMacGuffinID:
+func newFileBlock(algorithm Algorithm, key []byte) (stdcipher.Block, error) {
+	switch algorithm {
+	case AlgorithmMacGuffin:
 		return NewMacGuffin(key)
-	case fileMagentaID:
+	case AlgorithmMagenta:
 		return NewMagenta(key)
 	default:
-		return nil, fmt.Errorf("cipher: unknown file algorithm ID %d", id)
+		return nil, fmt.Errorf("cipher: unknown file algorithm ID %d", algorithm)
 	}
 }
 
-func writeCTRFile(dstPath string, src io.Reader, stream stdcipher.Stream, header []byte, digest io.Writer) (err error) {
+func writeFile(dstPath string, src io.Reader) (err error) {
 	dst, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
@@ -125,17 +103,7 @@ func writeCTRFile(dstPath string, src io.Reader, stream stdcipher.Stream, header
 		}
 	}()
 
-	var out io.Writer = dst
-	if digest != nil {
-		out = io.MultiWriter(out, digest)
-	}
-	if len(header) > 0 {
-		if _, err := out.Write(header); err != nil {
-			return fmt.Errorf("cipher: write file header: %w", err)
-		}
-	}
-	reader := &stdcipher.StreamReader{S: stream, R: src}
-	if _, err := io.Copy(out, reader); err != nil {
+	if _, err := io.Copy(dst, src); err != nil {
 		return fmt.Errorf("cipher: process file data: %w", err)
 	}
 	return nil

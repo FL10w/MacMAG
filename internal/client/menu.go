@@ -413,7 +413,7 @@ func (m *menu) askMagentaKeySize(token, path string) {
 	})
 }
 
-func (m *menu) startUpload(token, path, algorithm string, keyBytes int) {
+func (m *menu) startUpload(token, path string, algorithm cipher.Algorithm, keyBytes int) {
 	if token != m.token {
 		m.reject("Вход изменился. Начните отправку снова.")
 		return

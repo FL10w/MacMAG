@@ -13,12 +13,13 @@ import (
 
 var fileAlgorithms = []struct {
 	name      string
+	code      cipher.Algorithm
 	id        byte
 	blockSize int
 	key       []byte
 }{
-	{cipher.AlgorithmMacGuffin, 1, 8, []byte("0123456789abcdef")},
-	{cipher.AlgorithmMagenta, 2, 16, []byte("0123456789abcdef01234567")},
+	{"MacGuffin", cipher.AlgorithmMacGuffin, 1, 8, []byte("0123456789abcdef")},
+	{"MAGENTA", cipher.AlgorithmMagenta, 2, 16, []byte("0123456789abcdef01234567")},
 }
 
 func TestFileRoundTrip(t *testing.T) {
@@ -46,7 +47,7 @@ func TestFileRoundTrip(t *testing.T) {
 					}
 					writeFile(t, source, data)
 
-					if err := cipher.EncryptFile(source, encrypted, algorithm.name, algorithm.key); err != nil {
+					if _, err := cipher.EncryptFileWithHash(source, encrypted, algorithm.code, algorithm.key); err != nil {
 						t.Fatal(err)
 					}
 					sealed := readFile(t, encrypted)
@@ -86,7 +87,7 @@ func TestEncryptFileFreshIV(t *testing.T) {
 			first := filepath.Join(dir, "first.bin")
 			second := filepath.Join(dir, "second.bin")
 			for _, dst := range []string{first, second} {
-				if err := cipher.EncryptFile(source, dst, algorithm.name, algorithm.key); err != nil {
+				if _, err := cipher.EncryptFileWithHash(source, dst, algorithm.code, algorithm.key); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -114,7 +115,7 @@ func TestFileInvalidKeyLength(t *testing.T) {
 			writeFile(t, source, data)
 
 			invalidKey := algorithm.key[:len(algorithm.key)-1]
-			if err := cipher.EncryptFile(source, encrypted, algorithm.name, invalidKey); err == nil {
+			if _, err := cipher.EncryptFileWithHash(source, encrypted, algorithm.code, invalidKey); err == nil {
 				t.Fatal("encryption accepted a key of incorrect length")
 			}
 			requireMissing(t, encrypted)
@@ -122,7 +123,7 @@ func TestFileInvalidKeyLength(t *testing.T) {
 				t.Fatal("source file was modified")
 			}
 
-			if err := cipher.EncryptFile(source, encrypted, algorithm.name, algorithm.key); err != nil {
+			if _, err := cipher.EncryptFileWithHash(source, encrypted, algorithm.code, algorithm.key); err != nil {
 				t.Fatal(err)
 			}
 			if err := cipher.DecryptFile(encrypted, decrypted, invalidKey); err == nil {
@@ -170,7 +171,7 @@ func TestEncryptFilePreservesExistingFiles(t *testing.T) {
 	writeFile(t, dst, existing)
 
 	for _, path := range []string{source, dst} {
-		if err := cipher.EncryptFile(source, path, cipher.AlgorithmMacGuffin, fileAlgorithms[0].key); err == nil {
+		if _, err := cipher.EncryptFileWithHash(source, path, cipher.AlgorithmMacGuffin, fileAlgorithms[0].key); err == nil {
 			t.Fatalf("encryption overwrote %s", path)
 		}
 	}
@@ -187,7 +188,7 @@ func TestEncryptFileRemovesIncompleteOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := cipher.EncryptFile(source, dst, cipher.AlgorithmMacGuffin, fileAlgorithms[0].key); err == nil {
+	if _, err := cipher.EncryptFileWithHash(source, dst, cipher.AlgorithmMacGuffin, fileAlgorithms[0].key); err == nil {
 		t.Fatal("encryption accepted a directory as input")
 	}
 	requireMissing(t, dst)
